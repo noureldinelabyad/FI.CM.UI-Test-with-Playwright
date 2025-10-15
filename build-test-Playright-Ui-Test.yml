@@ -1,0 +1,105 @@
+trigger:
+- none
+
+parameters:
+- name:  url
+  default: 'https://cm-apl-test.vda.etu-on.f-i.de/'
+
+pool:
+  vmImage: 'windows-latest'
+
+variables:
+  localUrl: 'http://localhost:4200/'
+  vmUrl: ${{ parameters.url }}
+  projectPath: 'Thinfabrics.FI.CM.UI-Test\PlaywrightUiTest.csproj'
+  project : 'PlaywrightUiTest.dll'
+  videoPath: '$(Build.ArtifactStagingDirectory)/Recordings'
+
+stages:
+- stage: BuildAndPublish
+  jobs:
+  - job: Build
+    displayName: 'Build Project'
+    steps:
+    
+    - task: UseDotNet@2
+      inputs:
+        packageType: 'sdk'
+        version: '8.0.x'
+        installationPath: $(Agent.ToolsDirectory)/dotnet
+
+    - task: DotNetCoreCLI@2
+      displayName: 'Restore: Nuget packges'
+      inputs:
+        command: 'restore'
+        projects: $(projectPath)
+        feedsToUse: 'config'
+        nugetConfigPath: nuget.config
+
+    - task: DotNetCoreCLI@2
+      inputs:
+        command: 'publish'
+        publishWebProjects: false
+        projects: '$(projectPath)'
+        arguments: '--no-restore --framework net8.0 --self-contained -r win-x64 -c Release -o $(Build.ArtifactStagingDirectory)'
+
+    - task: PublishBuildArtifacts@1
+      inputs:
+        PathtoPublish: '$(Build.ArtifactStagingDirectory)'
+        ArtifactName: 'Test'
+        publishLocation: 'Container'
+
+- stage: VMDeploy
+  dependsOn: BuildAndPublish
+  jobs:
+
+  - deployment: VMDeploy
+    displayName: 'Deploy to VM'
+    environment: 
+     name: LAB
+     tags: TESTRUNNER
+     resourceType: virtualMachine
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - checkout: none
+          - download: current
+            artifact: Test
+
+          - task: PowerShell@2
+            displayName: get vm user
+            inputs:
+              targetType: 'inline'
+              script: |
+                # Get the current user running the VM
+                $currentUser = (whoami)
+                Write-Host "Current User: $currentUser"
+
+          - task: PowerShell@2
+            displayName: run test
+            inputs:
+              targetType: 'inline'
+              script: |
+                Add-Type -AssemblyName System.IO.Compression.FileSystem
+                if(Test-Path -Path "../a/Recordings"){rm "../a/Recordings" -Recurse -force}
+                if(Test-Path -Path "../Test/Thinfabrics.FI.CM.UI-Test"){rm "../Test/Thinfabrics.FI.CM.UI-Test" -Recurse -force}
+                [System.IO.Compression.ZipFile]::ExtractToDirectory("../Test/Thinfabrics.FI.CM.UI-Test.zip", "../Test/Thinfabrics.FI.CM.UI-Test")
+                cd ../Test/Thinfabrics.FI.CM.UI-Test
+                ./playwright.ps1 install
+                dotnet test $(project) --logger "trx;LogFileName=TestResults.trx" --% -- TestRunParameters.Parameter(name=\"url\",value=\"$(vmUrl)\")  TestRunParameters.Parameter(name=\"videoPath\",value=\"$(videoPath)\")
+              ignoreLASTEXITCODE: true
+          - task: PublishBuildArtifacts@1
+            displayName: Publish video recordings
+            inputs:
+              PathtoPublish: '$(videoPath)'
+              ArtifactName: 'Videos'
+              publishLocation: 'Container'
+            continueOnError: true
+
+          - task: PublishTestResults@2
+            inputs:
+              testResultsFormat: 'VSTest'
+              testResultsFiles: '$(Pipeline.Workspace)\Test\Thinfabrics.FI.CM.UI-Test\TestResults\*.trx'
+              failTaskOnFailedTests: true
+             
